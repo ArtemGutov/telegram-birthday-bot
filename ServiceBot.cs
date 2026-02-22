@@ -11,14 +11,13 @@ using static System.Net.Mime.MediaTypeNames;
 using static System.Runtime.InteropServices.JavaScript.JSType;
 using System.Text.Json.Serialization;
 
+
 namespace IgorBirthDayBot
 {
     public class ServiceBot
     {
-        private readonly TelegramBotClient _bot;
-        private readonly AppData _appData;
-        private readonly string _mediaBasePath;      // путь к папке Медиа
-        private readonly string _reasonsImagePath;   // путь к папке Фото с причинами  
+        public TelegramBotClient BotClient => _bot;
+        private readonly AppData _appData;          
         /// <summary>
         /// Это словарь: ключ — chatId, значение — MessageId последнего сообщения бота в этом чате.
         /// </summary>
@@ -26,58 +25,54 @@ namespace IgorBirthDayBot
         private readonly string? _yandexFolderId;
         private readonly string? _yandexApiKey;
         private readonly HttpClient? _yandexHttpClient;
-        private readonly Dictionary<long, List<YandexGptMessage>> _chatHistories = new();
+        private readonly Dictionary<long, List<YandexGptMessage>> _chatHistories = new();                
+        private readonly TelegramBotClient _bot;        
 
-        public ServiceBot(string botToken, string jsonDataPath, string yandexFolderId, string yandexApiKey)
+        public ServiceBot(string botToken, string jsonDataPath, string yandexFolderId,
+                          string yandexApiKey)
         {
             // Сохраняем параметры YandexGPT
             _yandexFolderId = yandexFolderId;
-            _yandexApiKey = yandexApiKey;
-
-            // Создаем HttpClient с большим таймаутом
-            var httpClient = new HttpClient
-            {
-                Timeout = TimeSpan.FromMinutes(5)  // 5 минут на загрузку медиа
-            };
+            _yandexApiKey = yandexApiKey;       
+           
 
             // Передаем его в конструктор TelegramBotClient
-            _bot = new TelegramBotClient(botToken, httpClient);
+            _bot = new TelegramBotClient(botToken);
 
             // Создаем отдельный HttpClient для YandexGPT
             _yandexHttpClient = new HttpClient();
             _yandexHttpClient.DefaultRequestHeaders.Add("Authorization", $"Api-Key {_yandexApiKey}");
-            _yandexHttpClient.Timeout = TimeSpan.FromSeconds(30); // таймаут для YandexGPT
+            _yandexHttpClient.Timeout = TimeSpan.FromSeconds(30);                      
 
+            // Загружаем данные из JSON файла
             if (!File.Exists(jsonDataPath))
                 throw new FileNotFoundException($"Файл {jsonDataPath} не найден!");
 
-            string jsonContent = File.ReadAllText(jsonDataPath);
-
+            string jsonContent = File.ReadAllText(jsonDataPath, Encoding.UTF8);
             _appData = JsonSerializer.Deserialize<AppData>(jsonContent)
                 ?? throw new InvalidOperationException("Не удалось прочитать data.json");
-
-            // Путь к корню проекта (поднимаемся из bin/Debug/net8.0/)
-            string projectRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", ".."));
-
-            // Основная папка с медиафайлами
-            _mediaBasePath = Path.Combine(projectRoot, "Медиа");
-
-            // Папка с картинками для причин
-            _reasonsImagePath = Path.Combine(projectRoot, "Медиа", "Фото с причинами");
-
-            Console.WriteLine($"Путь к медиа: {_mediaBasePath}");
-            Console.WriteLine($"Путь к причинам: {_reasonsImagePath}");
-            Console.WriteLine($"Папка медиа существует: {Directory.Exists(_mediaBasePath)}");
-            Console.WriteLine($"Папка причин существует: {Directory.Exists(_reasonsImagePath)}");
+            
+            // Определяем корень в зависимости от среды
+            string projectRoot;
+            if (Directory.Exists("/function/code"))
+            {
+                projectRoot = "/function/code";
+                Console.WriteLine("✅ Работаем в облаке Yandex");
+            }
+            else
+            {
+                projectRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", ".."));
+                Console.WriteLine("✅ Работаем локально");
+            }
+                        
 
             Console.WriteLine($"Пользователи, которые имеют доступ - {_appData.AllowedUsers.Count}:");
             foreach (var id in _appData.AllowedUsers)
             {
                 Console.WriteLine($"ID: {id}");
-            }
-            
+            }        
         }
-
+        
         public async Task StartAsync()
         {
             var cts = new CancellationTokenSource();
@@ -94,11 +89,9 @@ namespace IgorBirthDayBot
             );
 
             Console.WriteLine("Бот запущен! Напиши ему в Telegram.");
-            Console.WriteLine("Нажми Enter, чтобы остановить...");
-
             Console.ReadLine();
             cts.Cancel();
-        }
+        }        
 
         // вспомогательный метод для отправки/редактирования сообщения
         private async Task EditOrSend(ITelegramBotClient botClient, long chatId, string text, object? replyMarkup = null)
@@ -153,15 +146,25 @@ namespace IgorBirthDayBot
                     if (isBirthdayToday)
                     {
                         // Сегодня день рождения - добавляем поздравления
-                        systemMessage = "Сегодня у моего друга день рождения! Ты дружелюбный помощник. " +
-                                       "Отвечай с особой теплотой, добавляй поздравления в ответах. " +
-                                       "Используй эмодзи, будь душевным и праздничным.";
+                        systemMessage = "Ты - интеллектуальный помощник. Сегодня у моего друга день рождения! " +
+                                        "Правила работы:\n" +
+                                        "1. ВНИМАТЕЛЬНО читай вопрос пользователя и отвечай на него по существу.\n" +
+                                        "2. Если спрашивают факты (например, 'столица Карелии') - давай точный ответ.\n" +
+                                        "3. После ответа на вопрос можешь добавить небольшое поздравление с днём рождения.\n" +
+                                        "4. НЕ начинай каждый ответ с приветствия - это раздражает.\n" +
+                                        "5. Приветствуй только если пользователь сам поздоровался.\n" +
+                                        "6. Используй эмодзи умеренно, только для настроения.";
                     }
                     else
                     {
                         // Обычный день - просто дружелюбный помощник
-                        systemMessage = "Ты дружелюбный помощник и друг. Отвечай кратко, с юмором и теплотой. " +
-                                       "Будь душевным, используй эмодзи.";
+                        systemMessage = "Ты - интеллектуальный помощник. Твои правила:\n" +
+                                        "1. ВНИМАТЕЛЬНО читай сообщение пользователя и отвечай ТОЛЬКО на заданный вопрос.\n" +
+                                        "2. Если пользователь спрашивает факты (например, 'столица Карелии', 'кто написал войну и мир') - дай точный ответ сразу.\n" +
+                                        "3. НЕ НАЧИНАЙ с приветствия в каждом ответе - это раздражает.\n" +
+                                        "4. Приветствуй только если пользователь сам поздоровался.\n" +
+                                        "5. Будь полезным, кратким и по делу.\n" +
+                                        "6. Эмодзи используй редко, только для выражения эмоций, но не в ущерб содержанию.";
                     }
 
                     _chatHistories[chatId] = new List<YandexGptMessage>
@@ -250,59 +253,60 @@ namespace IgorBirthDayBot
 
         public async Task HandleUpdateAsync(ITelegramBotClient botClient, Update update, CancellationToken cancellationToken)
         {
+            Console.WriteLine(">>> HandleUpdateAsync STARTED");
+
+            var updateType = update.Message != null ? "Message" :
+                 update.CallbackQuery != null ? "CallbackQuery" :
+                 "Unknown";
+
+            Console.WriteLine($"📨 Получен update ID: {update.Id}, Type: {updateType}");
+
             // Обработка текстовых сообщений
-            if (update.Type == UpdateType.Message && update.Message?.Text != null)
+            if (update.Message != null && update.Message?.Text != null)
             {
                 var chatId = update.Message.Chat.Id;
                 var text = update.Message.Text;
 
+                Console.WriteLine($"🔍 Проверка доступа для chatId {chatId}");
                 // Проверка доступа
                 if (!_appData.AllowedUsers.Contains(chatId) || _appData.AllowedUsers == null)
                 {
                     await _bot.SendMessage(chatId, "Извините, этот бот только для именинника и его друзей 🎂");
                     return;
                 }
-
+                Console.WriteLine("✅ Доступ разрешён");
+                
                 // Обработка команды /start
-                if (text == "/start")
+                if (text.Trim() == "/start" || text.Trim() == "start" || text.Trim() == "пуск")
                 {
                     await SendWelcomeMessage(chatId);
-                    return; // ВАЖНО: добавляем return чтобы не продолжалась обработка
+                    return; // добавляем return чтобы не продолжалась обработка
                 }
 
-                // Создаем множество с командами меню для быстрой проверки
-                var menuCommands = new HashSet<string>
-                {
-                    "🎂 Почему ты крут",
-                    "📸 Фото",
-                    "🎵 Любимая музыка",
-                    "🎬 Видео",
-                    "← Назад"
-                };
+                // Унифицированная проверка с нормализацией текста
+                var normalizedText = text.Trim();
 
-                // Проверяем, является ли сообщение командой меню
-                if (menuCommands.Contains(text))
+                if (normalizedText == "🎂 Почему ты крут")
                 {
-                    // Обработка команд меню
-                    switch (text)
-                    {
-                        case "🎂 Почему ты крут":
-                            await ShowReasonsMenu(botClient, chatId);
-                            break;
-                        case "📸 Фото":
-                            await ShowPhotosMenu(botClient, chatId);
-                            break;
-                        case "🎵 Любимая музыка":
-                            await ShowMusicMenu(botClient, chatId);
-                            break;
-                        case "🎬 Видео":
-                            await ShowVideosMenu(botClient, chatId);
-                            break;
-                        case "← Назад":
-                            await SendMainMenu(botClient, chatId);
-                            break;
-                    }
+                    await ShowReasonsMenu(botClient, chatId);
                 }
+                else if (normalizedText == "📸 Фото")
+                {
+                    await ShowPhotosMenu(botClient, chatId);
+                }
+                else if (normalizedText == "🎵 Музычка")  // ← Кириллическая "М"!
+                {
+                    await ShowMusicMenu(botClient, chatId);
+                }
+                else if (normalizedText == "🎬 Видео")
+                {
+                    await ShowVideosMenu(botClient, chatId);
+                }
+                else if (normalizedText == "← Назад")
+                {
+                    await SendMainMenu(botClient, chatId);
+                }
+
                 // Проверяем, является ли текст кнопкой из "причин"
                 else if (_appData.Reasons.Any(r => r.ButtonText == text))
                 {
@@ -336,7 +340,7 @@ namespace IgorBirthDayBot
             }
 
             // Обработка Callback-запросов (нажатий на инлайн-кнопки)
-            if (update.Type == UpdateType.CallbackQuery && update.CallbackQuery?.Data != null)
+            else if (update.CallbackQuery != null && update.CallbackQuery.Data != null)
             {
                 var chatId = update.CallbackQuery.Message.Chat.Id;
                 var data = update.CallbackQuery.Data;
@@ -350,6 +354,13 @@ namespace IgorBirthDayBot
 
                 // Сразу отвечаем на callback, чтобы кнопка перестала крутиться
                 await botClient.AnswerCallbackQuery(update.CallbackQuery.Id);
+
+                // Если это команда старт из callback (кнопка "Запустить")
+                if (data == "/start" || data == "start" || data == "пуск")
+                {
+                    await SendWelcomeMessage(chatId);
+                    return;
+                }
 
                 // Используем switch expression для более чистой обработки
                 switch (data)
@@ -372,8 +383,7 @@ namespace IgorBirthDayBot
                         var videoFilename = s.Substring(6);
                         await SendSingleVideo(botClient, chatId, videoFilename);
                         break;
-                }
-                // ❌ УБРАЛ: лишний вызов AnswerCallbackQuery в конце (было дублирование)
+                }                
             }
         }
 
@@ -381,33 +391,64 @@ namespace IgorBirthDayBot
         {
             try
             {
-                // Отправляем фото с поздравлением
-                var welcomeImagePath = Path.Combine(AppContext.BaseDirectory, "welcome.jpg");
-                if (File.Exists(welcomeImagePath))
+                Console.WriteLine($"🎉 Отправка приветствия пользователю {chatId}");
+
+                // 1. Отправляем фото с поздравлением ИЗ ОБЛАЧНОГО ХРАНИЛИЩА
+                Console.WriteLine("🔍 Загрузка welcome фото из Storage...");
+                var welcomeImageStream = await GetFileFromLocal("welcome.jpg");
+
+                if (welcomeImageStream != null)
                 {
-                    await using var stream = File.OpenRead(welcomeImagePath);
-                    await _bot.SendPhoto(
-                        chatId,
-                        photo: new InputFileStream(stream, "welcome.jpg"),
-                        caption: "С Днём Рождения, друг! 🎉"
-                    );
+                    await using (welcomeImageStream)
+                    {
+                        await _bot.SendPhoto(
+                            chatId,
+                            photo: new InputFileStream(welcomeImageStream, "welcome.jpg"),
+                            caption: "🎉 С Днём Рождения, дружище Игорь! 🎂\r\n " +
+                            "Будь собой, чаще улыбайся и наслаждайся жизнью!!!\r\n🚁🚁🚁🚁🚁🚁🚁🚁🚁🚁🚁🚁🚁🚁🚁🚁🚁🚁"
+
+                        );
+                        Console.WriteLine("✅ Welcome фото отправлено");
+                    }
+                }
+                else
+                {
+                    Console.WriteLine("⚠️ Welcome фото не найдено, отправляю только текст");
+                    await _bot.SendMessage(chatId, "🎉 С Днём Рождения, Игорь! 🎂");
                 }
 
-                // Отправляем голосовое приветствие
-                var greetingPath = Path.Combine(AppContext.BaseDirectory, "greeting.ogg");
-                if (File.Exists(greetingPath))
+                // 2. Отправляем голосовое приветствие ИЗ ОБЛАЧНОГО ХРАНИЛИЩА
+                Console.WriteLine("🔍 Загрузка welcome аудио из Storage...");
+                var welcomeAudioStream = await GetFileFromLocal("audio_welcome.ogg");
+
+                if (welcomeAudioStream != null)
                 {
-                    await using var stream = File.OpenRead(greetingPath);
-                    await _bot.SendVoice(chatId, InputFile.FromStream(stream, "greeting.ogg"));
+                    await using (welcomeAudioStream)
+                    {
+                        await _bot.SendVoice(
+                            chatId,
+                            voice: new InputFileStream(welcomeAudioStream, "audio_welcome.ogg"),
+                            caption: "🎤 Послушай поздравление!"
+                        );
+                        Console.WriteLine("✅ Welcome аудио отправлено");
+                    }
+                }
+                else
+                {
+                    Console.WriteLine("⚠️ Welcome аудио не найдено");
                 }
 
-                // Отправляем главное меню
+                // 3. Отправляем главное меню
                 await SendMainMenu(_bot, chatId);
+
+                Console.WriteLine("✅ Приветствие полностью отправлено");
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"❌ Ошибка отправки приветствия: {ex.Message}");
-                await _bot.SendMessage(chatId, "С Днём Рождения! 🎂");
+                Console.WriteLine($"   Stack: {ex.StackTrace}");
+
+                // В случае ошибки отправляем просто текст и меню
+                await _bot.SendMessage(chatId, "🎉 С Днём Рождения! 🎂");
                 await SendMainMenu(_bot, chatId);
             }
         }
@@ -425,33 +466,59 @@ namespace IgorBirthDayBot
 
         private async Task ShowReason(ITelegramBotClient botClient, long chatId, string reasonId)
         {
+            Console.WriteLine($"\n🔍 ===== ПОИСК ПРИЧИНЫ {reasonId} =====");
+
+            // Ищем причину в данных
             var reason = _appData.Reasons.FirstOrDefault(r => r.Id == reasonId);
 
             if (reason == null)
             {
+                Console.WriteLine($"❌ Причина с ID {reasonId} не найдена");
                 await botClient.SendMessage(chatId, "Причина не найдена 😢");
                 return;
             }
 
-            if (!string.IsNullOrEmpty(reason.ImageFilename))
-            {
-                var imagePath = Path.Combine(_reasonsImagePath, reason.ImageFilename);
-                Console.WriteLine($"Ищу картинку причины: {imagePath}");
+            Console.WriteLine($"✅ Причина найдена: {reason.ButtonText}");
+            Console.WriteLine($"   - ImageFilename: {reason.ImageFilename ?? "null"}");
 
-                if (File.Exists(imagePath))
-                {
-                    await using var stream = File.OpenRead(imagePath);
-                    await botClient.SendPhoto(
-                        chatId,
-                        photo: new InputFileStream(stream, reason.ImageFilename),
-                        caption: reason.Message
-                    );
-                    return;  // Отправляем и выходим
-                }
+            // Проверяем, есть ли картинка
+            if (string.IsNullOrEmpty(reason.ImageFilename))
+            {
+                Console.WriteLine($"ℹ️ У причины нет картинки, отправляем только текст");
+                await botClient.SendMessage(chatId, reason.Message);
+                return;
             }
 
-            // Если фото нет или файл не найден - отправляем только текст
-            await botClient.SendMessage(chatId, reason.Message);
+            // Загружаем фото - передаем просто имя файла
+            var stream = await GetFileFromLocal(reason.ImageFilename);
+
+            if (stream != null)
+            {
+                try
+                {
+                    await using (stream)
+                    {
+                        await botClient.SendPhoto(
+                            chatId,
+                            new InputFileStream(stream, reason.ImageFilename),
+                            caption: reason.Message
+                        );
+                    }
+                    Console.WriteLine($"✅ Фото для причины {reasonId} успешно отправлено");
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"❌ Ошибка при отправке: {ex.Message}");
+                    await botClient.SendMessage(chatId, "Произошла ошибка при отправке фото");
+                }
+            }
+            else
+            {
+                Console.WriteLine($"❌ Файл {reason.ImageFilename} не найден в хранилище");
+
+                // Если фото не найдено, отправляем только текст
+                await botClient.SendMessage(chatId, reason.Message);
+            }
         }
 
         private async Task ShowPhotosMenu(ITelegramBotClient botClient, long chatId)
@@ -467,8 +534,16 @@ namespace IgorBirthDayBot
 
         private async Task ShowMusicMenu(ITelegramBotClient botClient, long chatId)
         {
+            Console.WriteLine($"🎵 Показываем меню музыки для {chatId}");
+            Console.WriteLine($"   Найдено треков: {_appData.MusicFiles.Count}");
+
+            foreach (var m in _appData.MusicFiles)
+            {
+                Console.WriteLine($"      - {m.Caption} -> music_{m.Filename}");
+            }
+
             var buttons = _appData.MusicFiles
-                .Select(f => InlineKeyboardButton.WithCallbackData(f.Title, $"music_{f.Filename}"))
+                .Select(f => InlineKeyboardButton.WithCallbackData(f.Caption, $"music_{f.Filename}"))
                 .Select(b => new[] { b })
                 .ToList();
             buttons.Add(new[] { InlineKeyboardButton.WithCallbackData("← Назад", "back") });
@@ -513,150 +588,202 @@ namespace IgorBirthDayBot
                 },
                 new[]
                 {
-                    new KeyboardButton("🎵 Mузычка"),
+                    new KeyboardButton("🎵 Музычка"),  
                     new KeyboardButton("🎬 Видео")
-                }                
+                }
             })
             { ResizeKeyboard = true };
 
             await _bot.SendMessage(chatId, "С Днём Рождения! 🎉 Выбери, что хочешь посмотреть:", replyMarkup: keyboard);
         }
-        
+
         private Task HandleErrorAsync(ITelegramBotClient botClient, Exception exception, CancellationToken cancellationToken)
         {
             Console.WriteLine($"❌ Ошибка: {exception.Message}");
             return Task.CompletedTask;
         }
-        
+
         private async Task SendSingleMusic(ITelegramBotClient botClient, long chatId, string filename)
         {
-            var filePath = Path.Combine(_mediaBasePath, "Музыка", filename);
-            Console.WriteLine($"Ищу музыку: {filePath}");
+            Console.WriteLine($"🔍 Отправка музыки: {filename}");
 
-            if (File.Exists(filePath))
+            // Ищем файл в данных
+            var musicFile = _appData.MusicFiles.FirstOrDefault(f => f.Filename == filename);
+
+            if (musicFile == null)
             {
-                var musicFile = _appData.MusicFiles.FirstOrDefault(f => f.Filename == filename);
-                string title = musicFile?.Title ?? "";
+                Console.WriteLine($"❌ Файл {filename} не найден в MusicFiles");
+                Console.WriteLine($"   Доступные файлы в MusicFiles:");
+                foreach (var m in _appData.MusicFiles)
+                {
+                    Console.WriteLine($"      - {m.Filename}");
+                }
+                await botClient.SendMessage(chatId, $"Музыка не найдена в данных 😢");
+                return;
+            }
 
+            Console.WriteLine($"✅ Найден в MusicFiles: {musicFile.Title} - {musicFile.Caption}");
+
+            // Получаем файл
+            var stream = await GetFileFromLocal(filename);
+
+            if (stream != null)
+            {
                 try
                 {
-                    await SendWithRetry(async () =>
+                    await using (stream)
                     {
-                        await using var stream = File.OpenRead(filePath);
-                        return await _bot.SendAudio(
-                            chatId, 
-                            new InputFileStream(stream, filename),
-                            performer: "С Днём Рождения!",
-                            title: title);
-                    });
-                }
-                catch(Exception ex)
-                {
-                    Console.WriteLine($"❌ Не удалось отправить {filename} после всех попыток: {ex.Message}");
-                    await _bot.SendMessage(chatId, $"Не удалось отправить музыку. Попробуйте позже.");
-                }
-                
-            }
-            else
-            {
-                await _bot.SendMessage(chatId, $"Музыка {filename} не найдена 😢");
-            }
-        }
-        
-        private async Task SendSinglePhoto(ITelegramBotClient botClient, long chatId, string filename)
-        {
-            string projectRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", ".."));
-            string filePath = Path.Combine(projectRoot, "Медиа", "Фото", filename);
-
-            Console.WriteLine($"Ищу фото: {filePath}");
-
-            if (File.Exists(filePath))
-            {
-                var photoFile = _appData.PhotoFiles.FirstOrDefault(f => f.Filename == filename);
-                string title = photoFile?.Title ?? "";
-
-                try
-                {
-                    // 🔥 ВОТ СЮДА ВСТАВЛЯЕМ RETRY ЛОГИКУ
-                    await SendWithRetry(async () => {
-                        await using var stream = File.OpenRead(filePath);
-                        return await _bot.SendPhoto(
+                        await botClient.SendAudio(
                             chatId,
                             new InputFileStream(stream, filename),
-                            caption: title
+                            title: musicFile.Title,
+                            performer: musicFile.Caption
                         );
-                    });
-
-                    Console.WriteLine($"✅ Фото {filename} успешно отправлено");
+                    }
+                    Console.WriteLine($"✅ Музыка {filename} отправлена");
                 }
                 catch (Exception ex)
                 {
-                    Console.WriteLine($"❌ Не удалось отправить {filename} после всех попыток: {ex.Message}");
-                    await _bot.SendMessage(chatId, $"Не удалось отправить фото. Попробуйте позже.");
+                    Console.WriteLine($"❌ Ошибка при отправке: {ex.Message}");
                 }
             }
             else
             {
-                await _bot.SendMessage(chatId, $"Фото {filename} не найдено 😢");
+                Console.WriteLine($"❌ Файл {filename} не найден в хранилище");
+
+                // Покажем, какие файлы есть в корне
+                string functionPath = "/function/code";
+                var files = Directory.GetFiles(functionPath, "*.mp3");
+                Console.WriteLine($"   Доступные MP3 в корне:");
+                foreach (var f in files)
+                {
+                    Console.WriteLine($"      {Path.GetFileName(f)}");
+                }
+            }
+        }
+
+        private async Task SendSinglePhoto(ITelegramBotClient botClient, long chatId, string filename)
+        {
+            Console.WriteLine($"🔍 Отправка фото: {filename}");
+
+            // Ищем файл в данных
+            var photoFile = _appData.PhotoFiles.FirstOrDefault(f => f.Filename == filename);
+
+            if (photoFile == null)
+            {
+                Console.WriteLine($"❌ Файл {filename} не найден в PhotoFiles");
+                await botClient.SendMessage(chatId, $"Фото не найдено в данных 😢");
+                return;
+            }
+
+            // Получаем файл
+            var stream = await GetFileFromLocal(filename);
+
+            if (stream != null)
+            {
+                try
+                {
+                    await using (stream)
+                    {
+                        await botClient.SendPhoto(
+                            chatId,
+                            new InputFileStream(stream, filename),
+                            caption: photoFile.Title  
+                        );
+                    }
+                    Console.WriteLine($"✅ Фото {filename} отправлено с подписью: {photoFile.Caption}");
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"❌ Ошибка при отправке: {ex.Message}");
+                    await botClient.SendMessage(chatId, $"Не удалось отправить фото. Попробуйте позже.");
+                }
+            }
+            else
+            {
+                Console.WriteLine($"❌ Фото {filename} не найдено в хранилище");
+                await botClient.SendMessage(chatId, $"Фото {filename} не найдено в хранилище 😢");
             }
         }
 
         private async Task SendSingleVideo(ITelegramBotClient botClient, long chatId, string filename)
         {
-            var filePath = Path.Combine(_mediaBasePath, "Видео", filename);
-            Console.WriteLine($"Ищу видео: {filePath}");
+            Console.WriteLine($"🔍 Отправка видео: {filename}");
 
-            if (File.Exists(filePath))
+            // Ищем файл в данных
+            var videoFile = _appData.VideoFiles.FirstOrDefault(f => f.Filename == filename);
+
+            if (videoFile == null)
             {
-                var videoFile = _appData.VideoFiles.FirstOrDefault(f => f.Filename == filename);
-                string title = videoFile?.Title ?? "";
+                Console.WriteLine($"❌ Файл {filename} не найден в VideoFiles");
+                await botClient.SendMessage(chatId, $"Видео не найдено в данных 😢");
+                return;
+            }
+
+            Console.WriteLine($"✅ Найден в VideoFiles: {videoFile.Title} - {videoFile.Caption}");
+
+            // Получаем файл
+            var stream = await GetFileFromLocal(filename);
+
+            if (stream != null)
+            {
                 try
                 {
-                    await SendWithRetry(async () =>
+                    await using (stream)
                     {
-                        await using var stream = File.OpenRead(filePath);
-                        return await _bot.SendVideo(
-                            chatId, 
-                            new InputFileStream(stream, filename), 
-                            caption: title);
-                    });
+                        await botClient.SendVideo(
+                            chatId,
+                            new InputFileStream(stream, filename),
+                            caption: videoFile.Caption,
+                            supportsStreaming: true  // Важно для видео!
+                        );
+                    }
+                    Console.WriteLine($"✅ Видео {filename} отправлено с подписью: {videoFile.Caption}");
                 }
-                catch(Exception ex)
+                catch (Exception ex)
                 {
-                    Console.WriteLine($"❌ Не удалось отправить {filename} после всех попыток: {ex.Message}");
-                    await _bot.SendMessage(chatId, $"Не удалось отправить видео. Попробуйте позже.");
+                    Console.WriteLine($"❌ Ошибка при отправке видео: {ex.Message}");
+                    Console.WriteLine($"   Stack: {ex.StackTrace}");
+                    await botClient.SendMessage(chatId, $"Не удалось отправить видео. Ошибка: {ex.Message}");
                 }
             }
             else
             {
-                await _bot.SendMessage(chatId, $"Видео {filename} не найдено 😢");
+                Console.WriteLine($"❌ Видео {filename} не найдено в хранилище");
+
+                // Покажем, какие видео есть в корне
+                string functionPath = "/function/code";
+                var files = Directory.GetFiles(functionPath, "*.mp4");
+                Console.WriteLine($"   Доступные MP4 в корне:");
+                foreach (var f in files)
+                {
+                    Console.WriteLine($"      {Path.GetFileName(f)}");
+                }
             }
         }
 
-        private async Task<T> SendWithRetry<T>(Func<Task<T>> action, int maxRetries = 3)
+        private async Task<Stream?> GetFileFromLocal(string fileName)
         {
-            int retryCount = 0;
-            while (retryCount < maxRetries)
+            try
             {
-                try
-                {
-                    return await action();
-                }
-                catch (Exception ex) when (ex.Message.Contains("timed out") || ex is TaskCanceledException)
-                {
-                    retryCount++;
-                    Console.WriteLine($"⚠️ Попытка {retryCount} из {maxRetries} не удалась: {ex.Message}");
+                string functionPath = "/function/code";
+                string name = Path.GetFileName(fileName);
+                
+                string filePath = Path.Combine(functionPath, name);
 
-                    if (retryCount == maxRetries)
-                        throw;
-
-                    // Ждем перед следующей попыткой (увеличиваем задержку с каждой попыткой)
-                    await Task.Delay(1000 * retryCount);
+                if (File.Exists(filePath))
+                {
+                    Console.WriteLine($"✅ НАЙДЕН: {filePath}");
+                    return File.OpenRead(filePath);
                 }
+                Console.WriteLine($"❌ Файл {name} не найден в {functionPath}");
+                return null;
             }
-
-            throw new InvalidOperationException("Не удалось выполнить операцию после всех попыток");
+            catch (Exception ex)
+            {
+                Console.WriteLine($"❌ Ошибка: {ex.Message}");
+                return null;
+            }
         }
-
     }
 }

@@ -1,7 +1,11 @@
-﻿using System.Diagnostics;
+﻿using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Text;
 using System.Text.Json;
-using Telegram.Bot;
+using System.Threading;
+using System.Threading.Tasks;
+using IgorBirthDayBot;
 using Telegram.Bot.Types;
 
 namespace IgorBirthDayBot.YandexCloud
@@ -9,166 +13,115 @@ namespace IgorBirthDayBot.YandexCloud
     public class CloudHandler
     {
         private static ServiceBot? _bot;
-        private static TelegramBotClient? _botClient;
-        private static readonly object _lock = new object();        
-        private static readonly JsonSerializerOptions _jsonOptions = new()
-        {
-            PropertyNameCaseInsensitive = true,
-            DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
-        };
+        private static readonly object _lock = new();
 
-        // Метод должен называться FunctionHandler (можно другое, но укажем в точке входа)
-        public async Task<Stream> FunctionHandler(Stream inputStream)
+        public async Task<Response> FunctionHandler(Dictionary<string, object> request)
         {
-            Stopwatch sw = Stopwatch.StartNew();
-            string updateId = "N/A";
-
             try
             {
-                Console.WriteLine("🚀 Функция запущена | Время: " + DateTime.UtcNow.ToString("o"));
+                Console.WriteLine("🚀 Функция запущена");
+                Console.WriteLine($"📊 Структура запроса: {string.Join(", ", request.Keys)}");
 
-                // === 1. Чтение и обработка входящего запроса ===
-                string rawBody = await ReadRequestBodyAsync(inputStream);
-                string updateJson = await ExtractUpdateJsonAsync(rawBody);
+                // Извлекаем тело запроса
+                string? body = request.TryGetValue("body", out var bodyObj) ? bodyObj?.ToString() : null;
+                bool isBase64 = request.TryGetValue("isBase64Encoded", out var base64Obj) &&
+                                base64Obj?.ToString() == "true";
 
-                if (string.IsNullOrWhiteSpace(updateJson))
+                // Декодируем base64 если нужно
+                if (isBase64 && !string.IsNullOrEmpty(body))
                 {
-                    Console.WriteLine("❌ Пустое тело запроса после обработки");
-                    return CreateResponse(400, "Invalid request body");
+                    var data = Convert.FromBase64String(body);
+                    body = Encoding.UTF8.GetString(data);
+                    Console.WriteLine("🔓 Декодировано из base64");
                 }
 
-                // === 2. Десериализация Update ===
-                Update? update;
-                try
+                if (string.IsNullOrEmpty(body))
                 {
-                    update = JsonSerializer.Deserialize<Update>(updateJson, _jsonOptions);
-                    updateId = update?.Id.ToString() ?? "N/A";
-                    Console.WriteLine($"📨 Update ID: {updateId} | Тип: {(update?.Message != null ? "Message" : update?.CallbackQuery != null ? "Callback" : "Unknown")}");
-                }
-                catch (Exception ex)
-                {
-                    Console.WriteLine($"❌ Ошибка десериализации Update: {ex.Message}");
-                    return CreateResponse(400, "Invalid Update format");
+                    Console.WriteLine("❌ Пустое тело запроса");
+                    return new Response
+                    {
+                        StatusCode = 400,
+                        Body = "Empty body",
+                        Headers = new Dictionary<string, string> { { "Content-Type", "text/plain" } }
+                    };
                 }
 
-                // === 3. Валидация обновления ===
-                if (update == null || (update.Message == null && update.CallbackQuery == null && update.InlineQuery == null))
+                Console.WriteLine($"📥 Получено тело ({body.Length} байт): {Truncate(body, 150)}");
+
+                // Десериализуем как объект Update от Telegram с игнорированием регистра
+                var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+                var update = JsonSerializer.Deserialize<Update>(body, options);
+                if (update == null || update.Id == 0)
                 {
-                    Console.WriteLine($"ℹ️ Пропущено обновление ID {updateId}: нет обрабатываемых данных");
-                    return CreateResponse(200, "Skipped");
+                    Console.WriteLine("❌ Не удалось распарсить Update");
+                    return new Response
+                    {
+                        StatusCode = 400,
+                        Body = "Invalid update",
+                        Headers = new Dictionary<string, string> { { "Content-Type", "text/plain" } }
+                    };
                 }
 
-                // === 4. Валидация переменных окружения ===
-                var validationError = ValidateEnvironmentVariables(out string botToken, out string yandexFolderId, out string yandexApiKey, out string jsonPath);
-                if (validationError != null)
+                Console.WriteLine($"✅ Update ID: {update.Id}, Type: {update.Type}");
+
+                // Инициализируем бота (один раз)
+                if (_bot == null)
                 {
-                    Console.WriteLine($"❌ {validationError}");
-                    return CreateResponse(500, "Configuration error");
+                    lock (_lock)
+                    {
+                        if (_bot == null)
+                        {
+                            var botToken = Environment.GetEnvironmentVariable("BOT_TOKEN") ?? "";
+                            var yandexApiKey = Environment.GetEnvironmentVariable("YANDEX_API_KEY") ?? "";
+                            var yandexFolderId = Environment.GetEnvironmentVariable("YANDEX_FOLDER_ID") ?? "";
+                            var jsonPath = "/function/code/dataIgor.json";
+
+                            Console.WriteLine("🔧 Инициализация бота...");
+                            _bot = new ServiceBot(botToken, jsonPath, yandexFolderId, yandexApiKey);
+                        }
+                    }
                 }
 
-                // === 5. Инициализация компонентов (один раз) ===
-                InitializeBot(botToken, jsonPath, yandexFolderId, yandexApiKey);
+                // ВАЖНО: Создаем CancellationToken с таймаутом
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
 
-                // === 6. Обработка обновления ===
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(25)); // Запас на сетевые задержки
-                await _bot.HandleUpdateAsync(_botClient, update, cts.Token);
+                // Обрабатываем апдейт
+                await _bot.HandleUpdateAsync(_bot.BotClient, update, cts.Token);
 
-                sw.Stop();
-                Console.WriteLine($"✅ Обработка завершена | Update ID: {updateId} | Время: {sw.ElapsedMilliseconds}мс");
-                return CreateResponse(200, "OK");
-            }
-            catch (OperationCanceledException)
-            {
-                Console.WriteLine($"⚠️ Таймаут обработки Update ID {updateId}");
-                return CreateResponse(504, "Request timeout");
+                return new Response
+                {
+                    StatusCode = 200,
+                    Body = "OK",
+                    Headers = new Dictionary<string, string> { { "Content-Type", "text/plain" } }
+                };
             }
             catch (Exception ex)
             {
-                // Безопасное логирование без раскрытия деталей
-                Console.WriteLine($"❌ Критическая ошибка (Update ID: {updateId}): {ex.GetType().Name} | {ex.Message}");
-                Console.Error.WriteLine(ex); // Полный стек в stderr
-                return CreateResponse(500, "Internal processing error");
-            }
-        }
-
-        private Stream CreateResponse(int statusCode, string body)
-        {
-            var response = new
-            {
-                statusCode,
-                body,
-                headers = new Dictionary<string, string> { { "Content-Type", "application/json" } },
-                isBase64Encoded = false
-            };
-            return new MemoryStream(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(response, _jsonOptions)));
-        }
-
-        private static async Task<string> ReadRequestBodyAsync(Stream inputStream)
-        {
-            using var reader = new StreamReader(inputStream, Encoding.UTF8);
-            return await reader.ReadToEndAsync();
-        }
-
-        private static async Task<string> ExtractUpdateJsonAsync(string rawRequest)
-        {
-            // Сначала пробуем распарсить как GatewayRequest
-            try
-            {
-                var gatewayReq = JsonSerializer.Deserialize<GatewayRequest>(rawRequest, _jsonOptions);
-                if (gatewayReq != null && !string.IsNullOrWhiteSpace(gatewayReq.Body))
+                Console.WriteLine($"❌ Ошибка: {ex.Message}");
+                Console.WriteLine($"   Stack: {ex.StackTrace}");
+                return new Response
                 {
-                    Console.WriteLine($" Gateway request detected | isBase64: {gatewayReq.IsBase64Encoded}");
-
-                    // Декодирование Base64 при необходимости
-                    string bodyContent = gatewayReq.IsBase64Encoded
-                        ? Encoding.UTF8.GetString(Convert.FromBase64String(gatewayReq.Body))
-                        : gatewayReq.Body;
-
-                    return bodyContent;
-                }
+                    StatusCode = 500,
+                    Body = $"Error: {ex.Message}",
+                    Headers = new Dictionary<string, string> { { "Content-Type", "text/plain" } }
+                };
             }
-            catch
-            {
-                // Игнорируем ошибки — попробуем как прямой Update
-            }
-
-            // Если не GatewayRequest — считаем, что это прямой Update
-            return rawRequest;
         }
 
-        private static string? ValidateEnvironmentVariables(
-            out string botToken,
-            out string yandexFolderId,
-            out string yandexApiKey,
-            out string jsonPath)
+        private string Truncate(string text, int maxLength)
         {
-            botToken = Environment.GetEnvironmentVariable("BOT_TOKEN") ?? "";
-            yandexFolderId = Environment.GetEnvironmentVariable("YANDEX_FOLDER_ID") ?? "";
-            yandexApiKey = Environment.GetEnvironmentVariable("YANDEX_API_KEY") ?? "";
-            jsonPath = Environment.GetEnvironmentVariable("JSON_PATH") ?? "/function/code/dataIgor.json";
-
-            if (string.IsNullOrWhiteSpace(botToken)) return "BOT_TOKEN не задан";
-            if (string.IsNullOrWhiteSpace(yandexFolderId)) return "YANDEX_FOLDER_ID не задан";
-            if (string.IsNullOrWhiteSpace(yandexApiKey)) return "YANDEX_API_KEY не задан";
-            if (!File.Exists(jsonPath)) return $"Файл данных не найден: {jsonPath}";
-
-            Console.WriteLine($"✅ Конфигурация валидна | JSON: {jsonPath}");
-            return null;
+            return text.Length <= maxLength ? text : text.Substring(0, maxLength) + "...";
         }
+    }
 
-        private static void InitializeBot(string botToken, string jsonPath, string folderId, string apiKey)
-        {
-            if (_bot != null) return;
 
-            lock (_lock)
-            {
-                if (_bot != null) return;
+    public class Response
+    {
+        public int StatusCode { get; set; }
+        public string Body { get; set; } = "";
+        public Dictionary<string, string> Headers { get; set; } = new();
+        public bool IsBase64Encoded { get; set; }
+    }
 
-                // Создаём ОДИН клиент для всех вызовов (потокобезопасен)
-                _botClient = new TelegramBotClient(botToken);
-                _bot = new ServiceBot(botToken, jsonPath, folderId, apiKey);
-                Console.WriteLine("✅ ServiceBot и TelegramBotClient инициализированы");
-            }
-        }
-    }    
 }
+
